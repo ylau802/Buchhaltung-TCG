@@ -2041,7 +2041,8 @@ function diff(src, list, prev, init, now, silentFrom) {
       if (!old) { if (i < limit) events.push(Object.assign({ k: 'new' }, ev, eilig || (kuenftig && it.a === 1) ? { pri: 1 } : null)); }
       else {
         const moved = old[0] != null && it.p != null ? it.p - old[0] : 0;
-        if (it.a === 1 && Math.abs(moved) > PRICE_MIN + 0.004) {
+        const schwelle = Math.max(PRICE_MIN, (old[0] || 0) * pctMin(src));
+        if (it.a === 1 && Math.abs(moved) > schwelle + 0.004) {
           events.push(Object.assign({ k: 'price', o: old[0] }, ev, eilig ? { pri: 1 } : null));
         } else if (it.a === 1 && moved) {
           // Kleiner Ausschlag (bei Importshops oft taeglich der Wechselkurs): nicht melden,
@@ -2067,6 +2068,17 @@ function diff(src, list, prev, init, now, silentFrom) {
 // der Preis um mehr als diesen Betrag bewegt hat – darunter ist es bei Importshops
 // meist nur der Wechselkurs.
 const PRICE_MIN = 1;
+// Manche Laeden drehen taeglich an den Preisen, ein paar Franken rauf, am naechsten
+// Tag wieder runter. Dort zaehlt zusaetzlich ein Mindest-Anteil: erst was darueber
+// hinausgeht, ist eine Meldung wert. Weil der alte Preis als Bezugspunkt stehen
+// bleibt (siehe "keep" im Vergleich), faellt ein echtes Klettern in kleinen
+// Schritten trotzdem auf, sobald es die Schwelle insgesamt reisst.
+const PCT_MIN = { 'friends-collective.site': 0.03, 'nosama': 0.03 };
+function pctMin(src) {
+  let h = '';
+  try { h = new URL(src.url).hostname.replace(/^www\./, ''); } catch (e) { /* ohne URL */ }
+  return PCT_MIN[h] || PCT_MIN[src.type] || 0;
+}
 const KIND_LABEL = { new: 'Neu', price: 'Preisänderung', stock: 'Wieder verfügbar', pre: 'Vorverkauf offen' };
 const deDate = (d) => { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(d || '')); return m ? m[3] + '.' + m[2] + '.' + m[1] : ''; };
 function describe(ev) {
