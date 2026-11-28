@@ -1380,6 +1380,7 @@ function rowHTML(L,r,cols){
   <td><div class="rowact">
     ${(L==='preorder'||r._po)?`<button data-got title="Lieferung eingetroffen – in die Eingänge buchen"><svg viewBox="0 0 24 24"><path d="M12 3v9m0 0l-4-4m4 4l4-4M4 14v5a2 2 0 002 2h12a2 2 0 002-2v-5"/></svg></button>`:''}
     ${r.pdf?`<button data-pdf title="Beleg ansehen · ${esc(r.pdf.name)}"><svg viewBox="0 0 24 24"><path d="M6 2h9l5 5v15H6z"/><path d="M15 2v5h5"/></svg></button>`:''}
+    ${L==='wareneingang'?`<button data-pre title="Zurück in die Preorders – diese Ware ist noch nicht geliefert"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></button>`:''}
     ${L==='warenausgang'?`<button data-storno title="${r.storno?'Storno aufheben – Beträge zurückholen':'Verkauf stornieren – Beträge auf 0, Ware zurück ins Lager'}"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M6 6l12 12"/></svg></button>`:''}
     <button data-edit title="Bearbeiten"><svg viewBox="0 0 24 24"><path d="M4 20h4l10-10-4-4L4 16v4z"/><path d="M13.5 6.5l4 4"/></svg></button>
     <button data-del title="Löschen"><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13"/></svg></button>
@@ -3212,6 +3213,7 @@ function wire(){
   $$('#view tbody tr').forEach(tr=>{
     const e=tr.querySelector('[data-edit]'), d=tr.querySelector('[data-del]'), p=tr.querySelector('[data-pdf]');
     const g=tr.querySelector('[data-got]'), st=tr.querySelector('[data-storno]');
+    const pz=tr.querySelector('[data-pre]');
     if(!e)return;
     const idx=[...tr.parentNode.children].indexOf(tr);
     // Preorder-Zeilen in den laufenden Kosten sind nur abgeleitet: Bearbeiten,
@@ -3222,6 +3224,7 @@ function wire(){
     d.onclick=()=>{ const r=currentSlice[idx]; if(r)confirmDel(lg(r),src(r)); };
     if(p) p.onclick=()=>{ const r=currentSlice[idx]; if(r)viewReceipt(lg(r),src(r)); };
     if(st) st.onclick=()=>{ const r=currentSlice[idx]; if(r)confirmStorno(src(r)); };
+    if(pz) pz.onclick=()=>{ const r=currentSlice[idx]; if(r&&!r._po)openZurueck(r); };
   });
 }
 async function viewReceipt(L,r){
@@ -3547,6 +3550,72 @@ async function submitForm(weiter){
    Teillieferungen sind der Normalfall: es wandert nur die eingetroffene Menge
    in den Wareneingang (und damit ins Lager), der Rest bleibt offen stehen.
    Versandkosten werden anteilig mitgenommen, die letzte Lieferung bekommt den Rest. */
+// Gegenstueck zu "Lieferung eingetroffen": ein Eingang, der noch gar nicht da ist,
+// wandert zurueck in die Preorders. Teilmengen gehen auch - dann bleibt der Rest
+// als Eingang stehen, der Versand wird anteilig mitgenommen.
+function openZurueck(row){
+  editing={L:'wareneingang',row,zurueck:true};
+  const menge=num(row.qty), ek=num(row.ek), ship=num(row.ship);
+  $('#panelTitle').textContent='Zurück in die Preorders';
+  $('#panelBody').innerHTML=`<p style="color:var(--ink-soft);margin:0 0 14px">
+      <b>${esc(row.sku||row.set||'Eingang')}</b>${row.set&&row.sku?` · ${esc(row.set)}`:''}<br>
+      <span style="color:var(--muted);font-size:12.5px">gebucht am ${DDE(row.d)}${row.shop?' bei '+esc(row.shop):''}
+      · ${N0(menge)} Stück für ${CHF(num(row.gross))}</span></p>
+    <form id="preForm">
+      <div class="fg"><label>Bestelldatum</label><input type="date" name="d" value="${esc(String(row.d||'').slice(0,10))}"></div>
+      <div class="fg"><label>Noch nicht geliefert</label>
+        <input type="text" inputmode="decimal" autocomplete="off" name="qty" value="${menge}">
+        <p class="fghint">Ist nur ein Teil ausstehend, hier diese Menge eintragen – der Rest bleibt in den Eingängen.</p></div>
+      <div class="calc" id="preCalc"></div>
+    </form>`;
+  $('#panelFoot').innerHTML=`<button class="btn ghost" id="cancelBtn" type="button">Abbrechen</button>
+    <button class="btn" id="preOk" type="button">In Preorders verschieben</button>`;
+  const form=$('#preForm');
+  const calc=()=>{
+    const n=Math.min(Math.max(num(form.qty.value),0),menge);
+    const voll=n>=menge-1e-9;
+    const sh=voll?ship:+(ship*(menge?n/menge:0)).toFixed(2);
+    const box=$('#preCalc'); if(!box)return;
+    box.innerHTML=`<span>${N0(n)} × ${N2(ek)} + ${N2(sh)} Versand → Preorders${voll?'':` · ${N0(menge-n)} bleiben im Eingang`}</span>
+      <span><b>${CHF(n*ek+sh)}</b></span>`;
+  };
+  form.oninput=calc; calc();
+  $('#cancelBtn').onclick=closeForm;
+  $('#preOk').onclick=()=>applyZurueck(row);
+  openPanel();
+}
+async function applyZurueck(row){
+  const fd=new FormData($('#preForm'));
+  const d=String(fd.get('d')||'').slice(0,10)||row.d||today();
+  const menge=num(row.qty), ek=num(row.ek), ship=num(row.ship);
+  let n=num(fd.get('qty'));
+  if(!(n>0)){ toast('Bitte eine Menge angeben'); return; }
+  if(n>menge) n=menge;
+  const voll=n>=menge-1e-9;
+  const sh=voll?ship:+(ship*(menge?n/menge:0)).toFixed(2);
+  const pre={id:uid(),d,sku:row.sku||'',cat:row.cat||'',form:row.form||'',set:row.set||'',
+    qty:+n.toFixed(4),got:0,ek,ship:sh,gross:+(n*ek+sh).toFixed(2),
+    shop:row.shop||'',person:row.person||''};
+  if(voll && row.pdf && FILES_BASE){
+    try{
+      const bytes=await downloadReceipt('wareneingang',row.id);
+      await uploadReceipt('preorder',pre.id,new File([bytes],row.pdf.name,{type:'application/pdf'}));
+      pre.pdf={...row.pdf};
+      await deleteReceipt('wareneingang',row.id);
+    }catch(e){}
+  }
+  store.preorder.push(pre);
+  if(voll){
+    store.wareneingang=store.wareneingang.filter(r=>r.id!==row.id);
+  }else{
+    const i=store.wareneingang.findIndex(r=>r.id===row.id);
+    if(i>=0){ const rest=+(menge-n).toFixed(4), restShip=+(ship-sh).toFixed(2);
+      store.wareneingang[i]={...store.wareneingang[i],qty:rest,ship:restShip,
+        gross:+(rest*ek+restShip).toFixed(2)}; }
+  }
+  persist(); closeForm(); draw();
+  toast(voll?'In die Preorders verschoben':N0(n)+' in die Preorders verschoben');
+}
 function openArrival(row){
   editing={L:'preorder',row,arrival:true};
   const offen=num(row.qty), ek=num(row.ek), ship=num(row.ship), got=num(row.got);
