@@ -1991,6 +1991,9 @@ async function sendPush(env, events, test, budget) {
   const msgs = single.map((e, i) => ({
     p: (e.pri || test) ? 1 : 0,
     c: wogCart(e.u),
+    // Adresse des gemeldeten Produkts: damit springt die App beim Antippen auf die Zeile.
+    // Entweder ganz oder gar nicht – eine gekuerzte Adresse wuerde nie treffen.
+    u: e.u && e.u.length <= 300 ? e.u : '',
     t: clip(pre + KIND_LABEL[e.k] + (e.s ? ' · ' + e.s : '') + (e.l ? ' · ' + e.l : ''), 80),
     b: clip(clip(e.t, 90) + '\n' + describe(e), 220),
     // eigener tag je Meldung, sonst ersetzen sich die Nachrichten auf dem Gerät

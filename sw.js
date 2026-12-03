@@ -1,6 +1,7 @@
 /* YL Service Worker – nur für Push-Benachrichtigungen (kein Caching: die Daten sind
    verschlüsselt und die App soll immer den aktuellen Stand laden). Der Worker schickt
-   { t: Titel, b: Text, g: Kennung }; ein Klick öffnet die App direkt auf der News-Seite.
+   { t: Titel, b: Text, g: Kennung, u: Produkt-Adresse }; ein Klick öffnet die App auf der
+   News-Seite und springt dort auf die Zeile des gemeldeten Produkts.
    g ist je Meldung verschieden, damit mehrere Nachrichten nebeneinander stehen
    bleiben und sich nicht gegenseitig ersetzen. */
 self.addEventListener('install', () => self.skipWaiting());
@@ -22,7 +23,8 @@ self.addEventListener('push', (event) => {
     renotify: true,
     requireInteraction: eilig,
     silent: !eilig,
-    data: { go: 'news', cart: d.c || '' },
+    // u = Adresse des gemeldeten Produkts; die App springt damit auf die Zeile.
+    data: { go: 'news', cart: d.c || '', u: d.u || '' },
   };
   // vibrate und silent zusammen lehnt Chrome ab.
   if (eilig) opt.vibrate = [120, 60, 120, 60, 240];
@@ -32,17 +34,22 @@ self.addEventListener('push', (event) => {
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const cart = (event.notification.data || {}).cart;
+  const data = event.notification.data || {};
+  const cart = data.cart;
   // "In den Warenkorb" oeffnet den Shop-Link; bestellt wird dort von Hand.
   if (event.action === 'cart' && cart) { event.waitUntil(self.clients.openWindow(cart)); return; }
+  const u = data.u || '';
   event.waitUntil((async () => {
     const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     const open = wins.find((c) => c.url.startsWith(self.registration.scope));
     if (open) {
       await open.focus();
-      open.postMessage({ go: 'news' });   // App schon offen: nur zur News-Seite wechseln
+      // App schon offen: zur News-Seite wechseln und dort auf das gemeldete Produkt springen
+      open.postMessage({ go: 'news', u });
     } else {
-      await self.clients.openWindow(self.registration.scope + '#news');
+      // Kaltstart: das Ziel muss durch die Adresse mitgegeben werden
+      await self.clients.openWindow(self.registration.scope + '#news'
+        + (u ? '?p=' + encodeURIComponent(u) : ''));
     }
   })());
 });

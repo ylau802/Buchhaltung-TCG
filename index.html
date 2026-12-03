@@ -250,6 +250,12 @@ td.cell-wrap{white-space:normal;min-width:150px;max-width:280px}
 tbody tr.po td{color:var(--ink-soft)}
 td.sto{color:var(--neg);text-decoration:line-through}
 tr.storno .cell-wrap{color:var(--neg)}
+/* Sprungziel: nach dem Antippen einer Push-Benachrichtigung blinkt die gemeldete
+   Zeile kurz auf, damit man sie in einer langen Liste sofort sieht. Bewusst als
+   Animation – die angehefteten Rand-Spalten haben eigene Hintergründe, und eine
+   Animation gewinnt in der Kaskade gegen diese Deklarationen. */
+tbody tr.jump td{animation:jumpflash 2.4s ease-out}
+@keyframes jumpflash{0%,55%{background:var(--gold-bg)}100%{background:transparent}}
 .rowact{display:flex;gap:4px;opacity:0;transition:opacity .12s}
 tr:hover .rowact{opacity:1}
 .rowact button{border:1px solid var(--line);background:var(--surface);border-radius:6px;
@@ -2758,7 +2764,7 @@ function wireFind(){
 }
 
 /* ---------- News (Shop-Monitor, läuft im Worker) ---------- */
-const news={data:null,loading:false,bg:0,err:'',fr:'',lang:'',kind:'',src:'',q:'',showSrc:false,showWatch:false,urls:'',addName:'',addNameTouched:false,addFr:[],fedit:null,ren:null,cfName:'',cfKw:'',msgs:[],auto:false,chat:[],wurls:'',wbusy:false};
+const news={data:null,loading:false,bg:0,err:'',fr:'',lang:'',kind:'',src:'',q:'',showSrc:false,showWatch:false,urls:'',addName:'',addNameTouched:false,addFr:[],fedit:null,ren:null,cfName:'',cfKw:'',msgs:[],auto:false,chat:[],wurls:'',wbusy:false,jump:null};
 const newsCatalog=()=>(news.data&&news.data.catalog)||['Pokémon','One Piece','Dragon Ball'];
 const NEWS_KIND={new:'Neu',price:'Preis',stock:'Wieder verfügbar',pre:'Vorverkauf'};
 // wog.ch legt per Link in den Warenkorb – derselbe Pfad, nur cart.add statt details.
@@ -2965,11 +2971,49 @@ async function pushTest(){
     toast(`Test-Push gesendet: ${nm} Nachricht${nm===1?'':'en'} an ${r.devices} Gerät${r.devices===1?'':'e'}`); }
   catch(e){ toast(e.message||'Fehler'); }
 }
+/* ---- Sprung zur gemeldeten Zeile ----
+   Ein Klick auf eine Push-Benachrichtigung soll nicht nur die News-Seite öffnen,
+   sondern die Meldung zeigen, um die es ging. Das Ziel wird nur vorgemerkt und beim
+   nächsten Aufbau der Seite eingelöst: beim Kaltstart sind die Meldungen noch nicht
+   geladen, und solange der Tresor zu ist, gibt es überhaupt keine Liste. */
+function newsJumpSet(u){
+  if(!u) return;
+  news.jump={u:String(u),t:Date.now()};
+  // Die gesuchte Zeile kann hinter einem gesetzten Filter liegen – also Filter weg.
+  news.q='';news.kind='';news.src='';news.fr='';news.lang='';
+}
+// Vergleich über Host und Pfad: derselbe Artikel kommt je nach Shop mit wechselnden
+// Query-Anhängseln (Tracking, Varianten-Nummer) und mal mit, mal ohne Schlussstrich.
+const jumpKey=u=>{ try{ const x=new URL(u,location.href);
+    return (x.host+x.pathname).replace(/\/+$/,'').toLowerCase(); }
+  catch(_){ return String(u).trim().toLowerCase(); } };
+function newsJumpRun(){
+  const j=news.jump; if(!j) return;
+  if(Date.now()-j.t>6e5){ news.jump=null; return; }   // nach 10 Minuten wartet niemand mehr darauf
+  const want=jumpKey(j.u);
+  const tr=$$('#view tr[data-ev]').find(x=>x.dataset.ev&&jumpKey(x.dataset.ev)===want);
+  if(!tr){
+    // Noch am Laden? Dann beim nächsten Aufbau erneut versuchen. Sonst ist die
+    // Meldung aus der Liste gelaufen (der Worker hält nur die neuesten).
+    if(news.data&&!news.loading){ news.jump=null; toast('Diese Meldung steht nicht mehr in der Liste'); }
+    return;
+  }
+  news.jump=null;
+  // Bewusst nur das Fenster scrollen: die Tabelle sitzt in einem horizontal
+  // scrollbaren Rahmen, und scrollIntoView würde sie zusätzlich seitwärts ziehen.
+  const r=tr.getBoundingClientRect();
+  window.scrollTo({top:Math.max(0,window.scrollY+r.top-(innerHeight-r.height)/2),behavior:'smooth'});
+  tr.classList.add('jump');
+  setTimeout(()=>{ tr.classList.remove('jump'); },2600);
+}
 if('serviceWorker' in navigator&&(location.protocol==='https:'||location.hostname==='localhost')){
   navigator.serviceWorker.register('sw.js').then(r=>r&&r.update()).catch(()=>{});
-  // Klick auf eine Benachrichtigung bei bereits offener App -> zur News-Seite
+  // Klick auf eine Benachrichtigung bei bereits offener App -> zur News-Seite,
+  // und dort direkt zu dem Produkt, das gemeldet wurde.
   navigator.serviceWorker.addEventListener('message',e=>{
-    if(e.data&&e.data.go==='news'){ try{ history.replaceState(null,'','#news'); }catch(_){} if(session&&$('#lock').hidden) go('news'); }
+    if(e.data&&e.data.go==='news'){ try{ history.replaceState(null,'','#news'); }catch(_){}
+      newsJumpSet(e.data.u);
+      if(session&&$('#lock').hidden){ if(route==='news') draw(); else go('news'); } }
   });
 }
 const sfr=s=>Array.isArray(s.fr)?s.fr:[]; // ältere Worker-Versionen liefern kein fr pro Quelle
@@ -3104,7 +3148,7 @@ function viewNews(){
   </div>
   ${d?`<div class="tbl-wrap"><table>
     <thead><tr><th>Produkt</th><th>Ereignis</th><th class="n">Preis</th><th>Status</th><th>Wann</th><th></th></tr></thead>
-    <tbody>${f.map(e=>`<tr>
+    <tbody>${f.map(e=>`<tr data-ev="${esc(e.u||'')}">
       <td class="cell-wrap" data-l="" style="min-width:260px"><div style="display:flex;align-items:center;gap:10px">
         ${e.i?`<img src="${esc(e.i)}" alt="" loading="lazy" style="width:36px;height:36px;object-fit:contain;border-radius:6px;flex:none;background:#fff;padding:2px">`:''}
         <div><a href="${esc(e.u)}" target="_blank" rel="noopener" style="color:var(--ink);font-weight:500;text-decoration:none">${esc(e.t)}</a>
@@ -3168,6 +3212,7 @@ function wireNews(){
   const q=$('#nQ'); if(q)q.oninput=debounce(()=>{news.q=q.value;draw();
     const el=$('#nQ'); if(el){el.focus();el.setSelectionRange(el.value.length,el.value.length);}},200);
   [['nKind','kind'],['nSrc','src'],['nFr','fr'],['nLang','lang']].forEach(([id,k])=>{ const el=$('#'+id); if(el)el.onchange=()=>{news[k]=el.value;draw();}; });
+  newsJumpRun();   // Ziel aus einer angetippten Benachrichtigung – erst jetzt steht die Tabelle
 }
 setInterval(()=>{ if(route==='news'&&document.visibilityState==='visible'&&!news.loading) loadNews(); },60000);
 
@@ -4087,7 +4132,11 @@ const freshSetup = !lsGet(VKEY) && !hasSeed && !SYNC;
 
 function showApp(){
   $('#lock').hidden=true;
-  { const h=location.hash.slice(1); if(NAV.some(n=>n[0]===h)) route=h; }
+  // War die App beim Antippen der Benachrichtigung geschlossen, steht das gemeldete
+  // Produkt als #news?p=<Adresse> in der Adresse.
+  { const h=location.hash.slice(1), i=h.indexOf('?'), r=i<0?h:h.slice(0,i);
+    if(NAV.some(n=>n[0]===r)) route=r;
+    if(r==='news'&&i>=0){ try{ newsJumpSet(new URLSearchParams(h.slice(i+1)).get('p')); }catch(_){} } }
   updateSyncUI();
   draw();
   if(SYNC){
