@@ -824,6 +824,7 @@ function fmtBytes(n){ n=Number(n)||0; if(n<1024)return n+' B'; if(n<1024*1024)re
   return (n/1024/1024).toFixed(1)+' MB'; }
 
 /* ---------- derived: Lager ---------- */
+const lagerKey=r=>r.sku||r.set||'—';
 function lager(sellPred){
   // Einkaufsseite (Ø-Stückkosten) immer über die gesamte Historie – das ist
   // eine Lagerbewertungs-Grösse. sellPred filtert nur, welche Verkäufe in
@@ -831,7 +832,7 @@ function lager(sellPred){
   // gewählten Zeitraum in der Übersicht); ohne sellPred zählen alle Verkäufe.
   const ein=rows('wareneingang'), aus=sellPred?rows('warenausgang').filter(sellPred):rows('warenausgang');
   const map=new Map();
-  const key=r=>r.sku||r.set||'—';
+  const key=lagerKey;
   for(const r of ein){ const k=key(r); const o=map.get(k)||blank(k,r);
     o.cat=o.cat||r.cat; o.form=o.form||r.form; o.set=o.set||r.set;
     o.buyQty+=num(r.qty); o.buyCost+=num(r.gross); map.set(k,o); }
@@ -1387,6 +1388,7 @@ function rowHTML(L,r,cols){
     ${(L==='preorder'||r._po)?`<button data-got title="Lieferung eingetroffen – in die Eingänge buchen"><svg viewBox="0 0 24 24"><path d="M12 3v9m0 0l-4-4m4 4l4-4M4 14v5a2 2 0 002 2h12a2 2 0 002-2v-5"/></svg></button>`:''}
     ${r.pdf?`<button data-pdf title="Beleg ansehen · ${esc(r.pdf.name)}"><svg viewBox="0 0 24 24"><path d="M6 2h9l5 5v15H6z"/><path d="M15 2v5h5"/></svg></button>`:''}
     ${L==='wareneingang'?`<button data-pre title="Zurück in die Preorders – diese Ware ist noch nicht geliefert"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></button>`:''}
+    ${L==='wareneingang'?`<button data-open title="Produkt öffnen – auf eine andere SKU umbuchen"><svg viewBox="0 0 24 24"><path d="M4 10h16v10H4z"/><path d="M4 10L7 4h10l3 6"/><path d="M12 4v6"/></svg></button>`:''}
     ${L==='warenausgang'?`<button data-storno title="${r.storno?'Storno aufheben – Beträge zurückholen':'Verkauf stornieren – Beträge auf 0, Ware zurück ins Lager'}"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M6 6l12 12"/></svg></button>`:''}
     <button data-edit title="Bearbeiten"><svg viewBox="0 0 24 24"><path d="M4 20h4l10-10-4-4L4 16v4z"/><path d="M13.5 6.5l4 4"/></svg></button>
     <button data-del title="Löschen"><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13"/></svg></button>
@@ -3258,7 +3260,7 @@ function wire(){
   $$('#view tbody tr').forEach(tr=>{
     const e=tr.querySelector('[data-edit]'), d=tr.querySelector('[data-del]'), p=tr.querySelector('[data-pdf]');
     const g=tr.querySelector('[data-got]'), st=tr.querySelector('[data-storno]');
-    const pz=tr.querySelector('[data-pre]');
+    const pz=tr.querySelector('[data-pre]'), op=tr.querySelector('[data-open]');
     if(!e)return;
     const idx=[...tr.parentNode.children].indexOf(tr);
     // Preorder-Zeilen in den laufenden Kosten sind nur abgeleitet: Bearbeiten,
@@ -3270,6 +3272,7 @@ function wire(){
     if(p) p.onclick=()=>{ const r=currentSlice[idx]; if(r)viewReceipt(lg(r),src(r)); };
     if(st) st.onclick=()=>{ const r=currentSlice[idx]; if(r)confirmStorno(src(r)); };
     if(pz) pz.onclick=()=>{ const r=currentSlice[idx]; if(r&&!r._po)openZurueck(r); };
+    if(op) op.onclick=()=>{ const r=currentSlice[idx]; if(r&&!r._po)openOeffnen(r); };
   });
 }
 async function viewReceipt(L,r){
@@ -3660,6 +3663,105 @@ async function applyZurueck(row){
   }
   persist(); closeForm(); draw();
   toast(voll?'In die Preorders verschoben':N0(n)+' in die Preorders verschoben');
+}
+/* ---------- Produkt oeffnen: Umbuchung auf eine andere SKU ----------
+   Wer ein Display aufreisst, hat danach kein Display mehr, sondern Karten.
+   Das Lager muss dieselbe Bewegung mitmachen, sonst werden Karten verkauft,
+   die nie eingekauft wurden - genau so entsteht ein negativer Bestand.
+   Gebucht wird in zwei Eingangszeilen mit demselben Betrag: eine negative auf
+   der Quelle, eine positive auf dem Ziel. Der Warenwert insgesamt bleibt also
+   gleich, nur seine Verteilung aendert sich.
+   Bewertet wird zum Ø EK/Stk der Quelle - mit diesem Preis steht die Position
+   im Lager, deshalb bleibt ihr Durchschnitt nach der Umbuchung unveraendert. */
+function openOeffnen(row){
+  const posAll=lager();
+  const findPos=k=>posAll.find(o=>o.key===k);
+  const quelle=findPos(lagerKey(row));
+  const unit=quelle?quelle.unit:(num(row.qty)?num(row.gross)/num(row.qty):num(row.ek));
+  const bestand=quelle?quelle.stock:num(row.qty);
+  if(!(unit>0)){ toast('Diese Position hat keinen Ø EK/Stk – ohne Einkaufswert gibt es nichts umzubuchen'); return; }
+  editing={L:'wareneingang',row,oeffnen:true};
+  const skuAll=[...new Set([...rows('wareneingang'),...rows('preorder'),...rows('warenausgang')]
+    .map(r=>r.sku).filter(Boolean))].sort().filter(k=>k!==lagerKey(row));
+  $('#panelTitle').textContent='Produkt öffnen';
+  $('#panelBody').innerHTML=`<p style="color:var(--ink-soft);margin:0 0 14px">
+      <b>${esc(row.sku||row.set||'Eingang')}</b>${row.set&&row.sku?` · ${esc(row.set)}`:''}<br>
+      <span style="color:var(--muted);font-size:12.5px">Ø EK/Stk im Lager <b>${N2(unit)}</b>
+      · Bestand ${N0(bestand)} Stück${row.d?' · zuletzt gebucht am '+DDE(row.d):''}</span></p>
+    <form id="opnForm">
+      <div class="fg"><label>Datum</label><input type="date" name="d" value="${today()}"></div>
+      <div class="fg"><label>Geöffnete Menge</label>
+        <input type="text" inputmode="decimal" autocomplete="off" name="qty" value="1">
+        <p class="fghint">Wird mit ${N2(unit)} pro Stück aus dieser Position ausgebucht – der Ø EK/Stk bleibt dadurch gleich.</p></div>
+      <div class="fg"><label>Ziel-SKU</label>
+        <input type="text" name="ziel" value="" list="dl_ziel" autocomplete="off" placeholder="z. B. PCG-Sammlung – oder neue SKU eintippen">
+        <datalist id="dl_ziel">${skuAll.map(o=>`<option value="${esc(o)}">`).join('')}</datalist></div>
+      <div class="fg"><label>Anzahl Karten</label>
+        <input type="text" inputmode="decimal" autocomplete="off" name="karten" value="" placeholder="wie viele Karten dabei herauskommen">
+        <p class="fghint">Der ausgebuchte Betrag verteilt sich gleichmässig auf diese Karten.</p></div>
+      <div class="fg"><label>Artikelform (Ziel)</label><input type="text" name="zform" value="" list="dl_zform" autocomplete="off">
+        <datalist id="dl_zform">${[...new Set(posAll.map(o=>o.form).filter(Boolean))].sort().map(o=>`<option value="${esc(o)}">`).join('')}</datalist></div>
+      <div class="fg"><label>Bezeichnung (Ziel)</label><input type="text" name="zset" value=""></div>
+      <div class="calc" id="opnCalc"></div>
+    </form>`;
+  $('#panelFoot').innerHTML=`<button class="btn ghost" id="cancelBtn" type="button">Abbrechen</button>
+    <button class="btn" id="opnOk" type="button">Umbuchen</button>`;
+  const form=$('#opnForm');
+  let zuletzt='';
+  const calc=()=>{
+    const n=num(form.qty.value), k=num(form.karten.value);
+    const ziel=String(form.ziel.value||'').trim();
+    // Artikelform und Bezeichnung aus der Zielposition uebernehmen, sobald eine
+    // bestehende SKU gewaehlt ist - aber nur beim Wechsel, damit eigene
+    // Eingaben nicht bei jedem Tastendruck ueberschrieben werden.
+    if(ziel!==zuletzt){
+      zuletzt=ziel;
+      const zp=findPos(ziel);
+      form.zform.value=(zp&&zp.form)||(ziel?'Einzelkarten':'');
+      form.zset.value=(zp&&zp.set)||'';
+    }
+    const wert=+(n*unit).toFixed(2);
+    const zp=findPos(ziel);
+    const box=$('#opnCalc'); if(!box)return;
+    const warn=[];
+    if(n>bestand+1e-9) warn.push(`Der Bestand ist nur ${N0(bestand)} – nach der Umbuchung steht die Position bei ${N0(bestand-n)}.`);
+    if(!ziel) warn.push('Noch keine Ziel-SKU gewählt.');
+    if(!(k>0)) warn.push('Noch keine Anzahl Karten eingetragen.');
+    const neuUnit=zp&&k>0?(zp.buyCost+wert)/(zp.buyQty+k):(k>0?wert/k:0);
+    box.innerHTML=`<div style="display:flex;flex-direction:column;align-items:stretch;gap:5px;width:100%">
+      <div style="display:flex;justify-content:space-between;gap:12px"><span>${esc(lagerKey(row))} &minus;${N0(n)} Stück</span><span><b>&minus;${CHF(wert)}</b></span></div>
+      <div style="display:flex;justify-content:space-between;gap:12px"><span>${ziel?esc(ziel):'Ziel'} +${k>0?N0(k):'?'} Karten${k>0?` à ${wert/k<0.1?(wert/k).toFixed(4):N2(wert/k)}`:''}</span><span><b>+${CHF(wert)}</b></span></div>
+      ${zp&&k>0?`<div style="display:flex;justify-content:space-between;gap:12px;color:var(--muted);font-size:12.5px"><span>Ø EK/Stk ${esc(ziel)}</span><span>${N2(zp.unit)} → ${N2(neuUnit)}</span></div>`:''}
+      <div style="color:var(--muted);font-size:12.5px">Warenwert insgesamt unverändert · beide Zeilen tragen Person „Umbuchung“</div>
+      ${warn.length?`<div style="color:var(--neg);font-size:12.5px">${warn.map(esc).join('<br>')}</div>`:''}
+    </div>`;
+  };
+  form.oninput=calc; calc();
+  $('#cancelBtn').onclick=closeForm;
+  $('#opnOk').onclick=()=>applyOeffnen(row,unit);
+  openPanel();
+}
+function applyOeffnen(row,unit){
+  const fd=new FormData($('#opnForm'));
+  const d=String(fd.get('d')||'').slice(0,10)||today();
+  const n=num(fd.get('qty')), k=num(fd.get('karten'));
+  const ziel=String(fd.get('ziel')||'').trim();
+  if(!(n>0)){ toast('Bitte die geöffnete Menge angeben'); return; }
+  if(!ziel){ toast('Bitte eine Ziel-SKU wählen'); return; }
+  if(ziel===lagerKey(row)){ toast('Ziel und Quelle sind dieselbe SKU'); return; }
+  if(!(k>0)){ toast('Bitte die Anzahl Karten angeben'); return; }
+  const wert=+(n*unit).toFixed(2);
+  if(!(wert>0)){ toast('Der umzubuchende Betrag ist 0'); return; }
+  // Derselbe Betrag zweimal, einmal mit Minus: so bleibt der Warenwert gleich.
+  const ab={id:uid(),d,sku:row.sku||'',cat:row.cat||'',form:row.form||'',set:row.set||'',
+    qty:-(+n.toFixed(4)),ek:+unit.toFixed(2),ship:0,gross:-wert,shop:'',person:'Umbuchung'};
+  const zp=lager().find(o=>o.key===ziel);
+  const zu={id:uid(),d,sku:ziel,cat:(zp&&zp.cat)||row.cat||'',form:String(fd.get('zform')||'').trim(),
+    set:String(fd.get('zset')||'').trim(),
+    qty:+k.toFixed(4),ek:+(wert/k).toFixed(4),ship:0,gross:wert,shop:'',person:'Umbuchung'};
+  store.wareneingang.push(ab,zu);
+  persist(); closeForm(); draw();
+  toast(`${N0(n)} × ${lagerKey(row)} geöffnet → ${N0(k)} Karten auf ${ziel}`);
 }
 function openArrival(row){
   editing={L:'preorder',row,arrival:true};
