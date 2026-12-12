@@ -594,6 +594,12 @@ const store={wareneingang:[],preorder:[],warenausgang:[],laufende_kosten:[]};
 // Gelernte Zuordnungen (Inseratstitel -> SKU, Bundle-Bestandteile). Liegt im
 // Tresor und wandert damit ueber den Sync auf alle Geraete.
 let maps={};
+// Stichtagssperre: bis zu diesem Datum (einschliesslich) ist die Buchhaltung zu.
+// Ein eingereichter Abschluss darf sich nicht mehr bewegen - und weil abschluss()
+// jedes Mal neu aus den Daten rechnet, wuerde eine spaet nachgetragene Zeile mit
+// altem Datum ihn still veraendern. Korrekturen gehoeren ins laufende Jahr.
+let sperre='';
+let sperrFrei=false;   // nur fuer reine Belegaenderungen kurz gesetzt
 let ready={wareneingang:false,preorder:false,warenausgang:false,laufende_kosten:false};
 let session=null;         // {key:CryptoKey, salt:Uint8Array, pass:string}
 let saveTimer=null, pushTimer=null;
@@ -661,13 +667,24 @@ async function decryptBytes(bytes,pass){
 /* ---------- unlock / persistence ---------- */
 function lsGet(k){ try{return localStorage.getItem(k)}catch(e){return null} }
 function lsSet(k,v){ try{localStorage.setItem(k,v)}catch(e){toast('Speicher nicht verfügbar');} }
-function snapshot(){ const o={_saved:new Date().toISOString(),maps};
+function snapshot(){ const o={_saved:new Date().toISOString(),maps,sperre};
   for(const L of LEDGERS) o[L]=store[L];
   return o; }
 // Ältere Backups kennen „preorder“ noch nicht – fehlende Journale werden einfach leer.
 function loadInto(data){
   for(const L of LEDGERS){ store[L]=Array.isArray(data[L])?data[L]:[]; ready[L]=true; }
   maps=(data.maps&&typeof data.maps==='object')?data.maps:{};   // aeltere Tresore kennen das noch nicht
+  sperre=/^\d{4}-\d{2}-\d{2}$/.test(data.sperre||'')?data.sperre:'';
+}
+const DTAG=d=>String(d||'').slice(0,10);
+const istGesperrt=d=>!!sperre && !!DTAG(d) && DTAG(d)<=sperre;
+// Prueft alle uebergebenen Daten. Liegt eines im gesperrten Zeitraum, sagt es
+// das und gibt false zurueck - der Aufrufer bricht dann ab.
+function sperrStop(daten,was){
+  const tr=(Array.isArray(daten)?daten:[daten]).filter(istGesperrt);
+  if(!tr.length) return false;
+  toast(`${was||'Diese Buchung'} liegt im gesperrten Zeitraum (bis ${DDE(sperre)}) – Sperre unter „Daten“ ändern`);
+  return true;
 }
 
 /* Zentrale Anmeldung: probiert lokalen Tresor -> Cloud -> Seed -> Neuanlage.
@@ -795,12 +812,14 @@ const isWebShop=s=>/\.[a-z]{2,6}$/i.test(String(s||'').trim());
 const normShop=s=>{ const v=String(s||'').trim(); return isWebShop(v)?v.toLowerCase():v; };
 const BUY_LEDGERS=['wareneingang','preorder','laufende_kosten'];   // Käufe; Verkäufe bleiben wie eingetragen
 async function saveRow(L,row){
+  if(!sperrFrei && istGesperrt(row.d)) throw new Error('gesperrt');
   const list=store[L], clean={...row}; delete clean._ym;
   const i=list.findIndex(r=>r.id===clean.id);
   if(i>=0)list[i]=clean; else list.push(clean);
   persist();
 }
 async function removeRow(L,row){
+  if(istGesperrt(row.d)) throw new Error('gesperrt');
   store[L]=store[L].filter(r=>r.id!==row.id);
   if(row.pdf) deleteReceipt(L,row.id).catch(()=>{});
   persist();
@@ -928,6 +947,7 @@ function confirmPortoB(){
     <button class="btn" id="pbGo" type="button">Übernehmen</button>`;
   $('#cancelBtn').onclick=closeForm;
   $('#pbGo').onclick=async()=>{
+    if(sperrStop(plan.flatMap(x=>[x.ziel.d,...x.andere.map(r=>r.d)]),'Mindestens eine dieser Zeilen')) return;
     try{
       let n=0;
       for(const x of plan){
@@ -1156,6 +1176,22 @@ function viewOverview(){
     <div class="count" id="recCount"></div>
     <button class="btn" id="recDownload" style="margin-top:12px">Belege als ZIP herunterladen</button>
   </div>`:''}
+
+  <div class="card">
+    <h2>Abschluss sperren</h2>
+    <div class="cap">Bis und mit diesem Datum lässt sich nichts mehr anlegen, ändern oder löschen –
+      auch nicht über Import, Sammeländerung oder Storno. Ein eingereichter Abschluss bleibt damit so,
+      wie du ihn eingereicht hast; Korrekturen buchst du im laufenden Jahr. Leer = keine Sperre.</div>
+    <div class="toolbar" style="margin:0">
+      <div class="field"><input type="date" id="sperrDatum" value="${esc(sperre)}"></div>
+      <button class="btn ghost sm" id="sperrSet"><svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="1.5"/><path d="M8 11V8a4 4 0 018 0v3"/></svg>Sperre setzen</button>
+      ${sperre?`<button class="btn ghost sm" id="sperrWeg" style="color:var(--neg)">Sperre aufheben</button>`:''}
+    </div>
+    <div class="chart-hint">${sperre
+      ? (n=>`Gesperrt bis <b>${DDE(sperre)}</b> – ${N0(n)} ${n===1?'Eintrag ist':'Einträge sind'} geschützt.`)(
+          LEDGERS.reduce((n,L)=>n+store[L].filter(r=>istGesperrt(r.d)).length,0))
+      : 'Zurzeit ist nichts gesperrt. Setz die Sperre, sobald der Abschluss exportiert und eingereicht ist.'}</div>
+  </div>
 
   <div class="card">
     <h2>Daten &amp; Sicherung</h2>
@@ -1897,6 +1933,7 @@ async function rcUebernehmen(){
   const fertig=rcState.zeilen.filter(rcNehmen);
   const sprung=rcState.zeilen.filter(z=>z.dup&&!z.erneut).length;
   if(!fertig.length) return;
+  if(sperrStop(fertig.flatMap(z=>rcBuchungen(z,rcState.fee).map(b=>b.d)),'Mindestens einer dieser Verkäufe')) return;
   const m=rcMaps(); let n=0;
   for(const z of fertig){
     for(const b of rcBuchungen(z,rcState.fee)){ store.warenausgang.push(b); n++; }
@@ -2399,6 +2436,8 @@ async function fxUebernehmen(){
   const S=fxState, r2=v=>+Number(v).toFixed(2);
   const akt=S.plan.treffer.filter(t=>!S.aus[t.id]);
   if(!akt.length) return;
+  const betroffen=akt.map(t=>(store.warenausgang.find(x=>x.id===t.id)||{}).d).filter(Boolean);
+  if(sperrStop(betroffen,'Mindestens eine dieser Zeilen')) return;
   let n=0, dG=0;
   for(const t of akt){
     const r=store.warenausgang.find(x=>x.id===t.id); if(!r) continue;
@@ -2652,7 +2691,7 @@ function viewErfolg(){
   const zeit=period==='all'?'Gesamter Zeitraum':(periodMonths().length?monthName(periodMonths()[0])+' – '+monthName(a.bis):'—');
   return `
   <div class="phead">
-    <div><h1>Erfolgsrechnung</h1><p>Kontenrahmen KMU · ${esc(zeit)}</p></div>
+    <div><h1>Erfolgsrechnung</h1><p>Kontenrahmen KMU · ${esc(zeit)}${sperre?` · gesperrt bis ${DDE(sperre)}`:''}</p></div>
     <div class="expbar">${exportBar()}<div class="field"><select id="period">${periodOpts()}</select></div></div>
   </div>
   ${a.ohneEingang.length?`<div class="banner warn"><span><b>${a.ohneEingang.length} verkaufte${a.ohneEingang.length===1?'r Artikel hat':' Artikel haben'} keinen Wareneingang</b>
@@ -3248,6 +3287,17 @@ function wire(){
   const ex=$('#exportBtn'); if(ex)ex.onclick=exportCSV;
   const bind=(id,fn)=>{ const el=$('#'+id); if(el)el.onclick=fn; };
   bind('dBackup',exportVault); bind('dImport',importData); bind('dJson',exportJSON);
+  if($('#sperrDatum')){
+    bind('sperrSet',()=>{
+      const v=DTAG($('#sperrDatum').value);
+      if(!/^\d{4}-\d{2}-\d{2}$/.test(v)){ toast('Bitte ein Datum wählen'); return; }
+      const n=LEDGERS.reduce((x,L)=>x+store[L].filter(r=>DTAG(r.d)&&DTAG(r.d)<=v).length,0);
+      if(!confirm(`Alles bis und mit ${DDE(v)} sperren?\n\n${n} Einträge lassen sich danach nicht mehr ändern oder löschen. Aufheben kannst du die Sperre jederzeit hier.`)) return;
+      sperre=v; persist(); draw(); toast(`Gesperrt bis ${DDE(v)}`); });
+    bind('sperrWeg',()=>{
+      if(!confirm(`Sperre bis ${DDE(sperre)} aufheben?\n\nDanach lassen sich Einträge aus einem abgeschlossenen Zeitraum wieder ändern – und ein bereits eingereichter Abschluss rechnet sich still neu.`)) return;
+      sperre=''; persist(); draw(); toast('Sperre aufgehoben'); });
+  }
   bind('dAdd',addEntries);
   bind('dPass',changePass); bind('dReset',resetDevice);
   bind('dPull',async()=>{ toast('Lade aus der Cloud…'); syncRev=0; await syncPull(false);
@@ -3573,6 +3623,13 @@ async function submitForm(weiter){
     rec[k]=v;
   }
   if(!rec.d){ toast('Bitte Datum angeben'); return; }
+  // Beim Bearbeiten zaehlt auch das alte Datum: eine Zeile aus dem gesperrten
+  // Zeitraum herauszuschieben veraendert ihn genauso. Haengt sich dagegen nur ein
+  // Beleg an eine bestehende Zeile, bleibt jede Zahl gleich - das bleibt erlaubt,
+  // denn aufbewahrungspflichtig sind die Belege so oder so.
+  const nurBeleg=!!row && [...new Set([...Object.keys(rec),...Object.keys(row)])]
+    .every(k=>k==='pdf'||k==='_ym'||String(rec[k]??'')===String(row[k]??''));
+  if(!nurBeleg && sperrStop([rec.d,row&&row.d].filter(Boolean),'Dieser Eintrag')) return;
   if(BUY_LEDGERS.includes(L)) rec.shop=normShop(rec.shop);   // tutti.ch statt Tutti.ch
   // auto net/gross if empty
   if(L==='warenausgang'&&!num(fd.get('net')))rec.net=+(num(rec.price)+num(rec.cust)-num(rec.fees)-num(rec.porto)).toFixed(2);
@@ -3583,7 +3640,8 @@ async function submitForm(weiter){
     if(pendingRemove && rec.pdf){ await deleteReceipt(L,rec.id); delete rec.pdf; }
     if(pendingFile){ await uploadReceipt(L,rec.id,pendingFile);
       rec.pdf={name:pendingFile.name,size:pendingFile.size,at:new Date().toISOString()}; }
-    await saveRow(L,rec,oldYm);
+    sperrFrei=nurBeleg;
+    try{ await saveRow(L,rec,oldYm); } finally{ sperrFrei=false; }
     if(!row) page=0;   // neuer Eintrag: erste Seite zeigen …
     if(weiter&&!row){
       // Panel bleibt offen: nur das Wiederkehrende bleibt stehen, der Rest ist leer.
@@ -3601,7 +3659,8 @@ async function submitForm(weiter){
     if(!row){ const reduced=matchMedia('(prefers-reduced-motion: reduce)').matches;
       window.scrollTo({top:0,behavior:reduced?'auto':'smooth'}); }  // … und dorthin scrollen
   }catch(e){
-    toast(e.message==='no-sync'?'Beleg braucht aktiven Sync':e.message==='too-big'?'PDF zu gross (max. 15 MB)':'Fehler beim Speichern');
+    toast(e.message==='gesperrt'?`Gesperrt bis ${DDE(sperre)} – Korrektur bitte im laufenden Jahr buchen`
+      :e.message==='no-sync'?'Beleg braucht aktiven Sync':e.message==='too-big'?'PDF zu gross (max. 15 MB)':'Fehler beim Speichern');
     btn.textContent=row?'Speichern':'Anlegen'; btn.disabled=false;
   }
 }
@@ -3613,6 +3672,7 @@ async function submitForm(weiter){
 // wandert zurueck in die Preorders. Teilmengen gehen auch - dann bleibt der Rest
 // als Eingang stehen, der Versand wird anteilig mitgenommen.
 function openZurueck(row){
+  if(sperrStop(row.d,'Dieser Eingang')) return;
   editing={L:'wareneingang',row,zurueck:true};
   const menge=num(row.qty), ek=num(row.ek), ship=num(row.ship);
   $('#panelTitle').textContent='Zurück in die Preorders';
@@ -3650,6 +3710,7 @@ async function applyZurueck(row){
   let n=num(fd.get('qty'));
   if(!(n>0)){ toast('Bitte eine Menge angeben'); return; }
   if(n>menge) n=menge;
+  if(sperrStop([d,row.d],'Diese Verschiebung')) return;
   const voll=n>=menge-1e-9;
   const sh=voll?ship:+(ship*(menge?n/menge:0)).toFixed(2);
   const pre={id:uid(),d,sku:row.sku||'',cat:row.cat||'',form:row.form||'',set:row.set||'',
@@ -3827,6 +3888,7 @@ function applyOeffnen(row,unit,ziele){
   const d=String(new FormData(form).get('d')||'').slice(0,10)||today();
   const n=num(form.qty.value);
   if(!(n>0)){ toast('Bitte die geöffnete Menge angeben'); return; }
+  if(sperrStop(d,'Diese Umbuchung')) return;
   const g=+(n*unit).toFixed(2);
   if(!(g>0)){ toast('Der umzubuchende Betrag ist 0'); return; }
   const liste=ziele.filter(z=>z.ziel||num(z.karten)>0);
@@ -3858,6 +3920,7 @@ function applyOeffnen(row,unit,ziele){
     : `${N0(n)} × ${lagerKey(row)} geöffnet → ${N0(karten)} Karten auf ${liste.length} SKUs`);
 }
 function openArrival(row){
+  if(sperrStop(row.d,'Diese Preorder')) return;
   editing={L:'preorder',row,arrival:true};
   const offen=num(row.qty), ek=num(row.ek), ship=num(row.ship), got=num(row.got);
   $('#panelTitle').textContent='Lieferung eingetroffen';
@@ -3894,6 +3957,7 @@ async function applyArrival(row){
   const offen=num(row.qty), ek=num(row.ek), ship=num(row.ship);
   let n=num(fd.get('qty'));
   if(!(n>0)){ toast('Bitte eine gelieferte Menge angeben'); return; }
+  if(sperrStop(d,'Diese Lieferung')) return;
   if(n>offen) n=offen;
   const full=n>=offen-1e-9;
   const sh=full?ship:+(ship*(offen?n/offen:0)).toFixed(2);
@@ -3954,6 +4018,7 @@ async function applyBulk(L,list){
   const fd=new FormData($('#bulkForm')); const changes={};
   for(const [k] of BULK_FIELDS[L]){ const v=(fd.get(k)||'').trim(); if(v) changes[k]=v; }
   if(!Object.keys(changes).length){ toast('Bitte mindestens ein Feld ausfüllen'); return; }
+  if(sperrStop(list.map(r=>r.d),'Mindestens einer dieser Einträge')) return;
   const txt=Object.entries(changes).map(([k,v])=>`${BULK_FIELDS[L].find(f=>f[0]===k)[1]} → ${v}`).join('\n');
   if(!confirm(`${list.length} Einträge ändern?\n\n${txt}\n\nVorher wird automatisch ein verschlüsseltes Backup heruntergeladen.`)) return;
   let gesichert=false;
@@ -3965,6 +4030,7 @@ async function applyBulk(L,list){
   toast(`${list.length} Einträge geändert`);
 }
 function confirmDel(L,row){
+  if(sperrStop(row.d,'Dieser Eintrag')) return;
   editing={L,row};
   $('#panelTitle').textContent='Eintrag löschen';
   $('#panelBody').innerHTML=`<p style="color:var(--ink-soft)">Diesen Eintrag wirklich löschen?</p>
@@ -4002,6 +4068,7 @@ async function stornoSetzen(row,an){
   await saveRow('warenausgang',r);
 }
 function confirmStorno(row){
+  if(sperrStop(row.d,'Dieser Verkauf')) return;
   const an=!row.storno, alt=row.storno||row;
   editing={L:'warenausgang',row};
   $('#panelTitle').textContent=an?'Verkauf stornieren':'Storno aufheben';
@@ -4184,6 +4251,9 @@ function addEntries(){
       n+=neu[L].length;
     }
     if(!n){ toast('Keine Einträge in der Datei'); return; }
+    // Entweder ganz oder gar nicht: eine halb eingespielte Datei waere schlimmer
+    // als eine abgewiesene.
+    if(sperrStop(LEDGERS.flatMap(L=>neu[L].map(r=>r.d)),'Mindestens ein Eintrag der Datei')) return;
     const lines=LEDGERS.filter(L=>neu[L].length).map(L=>`${neu[L].length} ${TITLES[L][0]}`).join(', ');
     if(!confirm(`${n} Eintr${n===1?'ag':'äge'} anfügen (${lines})?\n\nVorhandene Einträge bleiben unverändert.`)) return;
     for(const L of LEDGERS) store[L].push(...neu[L]);
